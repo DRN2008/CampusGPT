@@ -115,7 +115,7 @@ Your browser opens at `http://localhost:8501`.
 The app is deployed on **Streamlit Community Cloud**. To deploy your own copy:
 
 1. Push this repo to GitHub.
-2. Create an app on [share.streamlit.io](https://share.streamlit.io) and select `app.py`.
+2. Create an app on [share.streamlit.io](https://campusgpt-proj1.streamlit.app/) and select `app.py`.
 3. Under **Advanced settings → Secrets**, add:
    ```toml
    GOOGLE_API_KEY = "your_api_key_here"
