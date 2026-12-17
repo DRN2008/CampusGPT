@@ -1,0 +1,6 @@
+streamlit
+pypdf
+google-generativeai
+faiss-cpu
+numpy
+python-dotenv
