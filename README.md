@@ -140,6 +140,9 @@ The app is deployed on **Streamlit Community Cloud**. To deploy your own copy:
 
 ---
 
+- The live demo uses a shared free Gemini quota. If it's busy, paste your own free API key in the sidebar.
+- Very large PDFs (over about 40 pages) are blocked in the demo to protect the quota.
+
 ## 👤 Author
 
 **Deekshith R.N**
