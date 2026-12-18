@@ -8,8 +8,8 @@ st.set_page_config(page_title="CampusGPT", page_icon="🎓", layout="wide")
 
 QUOTA_MSG = (
     "⚠️ The shared Gemini free quota is used up right now. "
-    "Please try again in a few minutes, use a smaller PDF, "
-    "or paste your own free Gemini API key in the sidebar (🔑 section)."
+    "Please try again in a few minutes, or paste your own free Gemini API key "
+    "in the sidebar (🔑 section)."
 )
 
 # ---------- server API key (local .env or Streamlit Cloud secrets) ----------
@@ -22,10 +22,12 @@ if not server_key:
 
 # ---------- session state ----------
 defaults = {
-    "messages": [],       # chat history: {"role", "content", "sources"}
-    "index": None,
-    "chunks": None,
-    "files_key": None,    # remembers which files were indexed
+    "messages": [],       # chat history: {"role", "content", "sources", "searched"}
+    "sections": None,     # list of section dicts
+    "router": None,       # local keyword router
+    "cache": {},          # section id -> (faiss index, chunks), built lazily
+    "files_key": None,    # remembers which files were loaded
+    "topic_map": None,
     "questions": None,
 }
 for k, v in defaults.items():
@@ -34,7 +36,7 @@ for k, v in defaults.items():
 # ---------- sidebar ----------
 with st.sidebar:
     st.title("🎓 CampusGPT")
-    st.caption("Ask questions from your own PDFs.")
+    st.caption("Ask questions from your own PDFs, even big ones.")
 
     uploaded = st.file_uploader("Upload PDF(s)", type="pdf", accept_multiple_files=True)
 
@@ -49,18 +51,10 @@ with st.sidebar:
     st.subheader("Settings")
     mode = st.selectbox("Answer style", list(rag.MODES.keys()))
     top_k = st.slider("Chunks to retrieve (top-k)", 1, 8, 4)
+    n_sections = st.slider("Sections to search (auto mode)", 1, 4, 2,
+                           help="More sections = wider search but slower and uses more quota.")
     min_score = st.slider("Relevance threshold", 0.0, 0.9, 0.45, 0.05,
                           help="Chunks scoring below this are ignored.")
-
-    if st.button("Clear chat"):
-        st.session_state.messages = []
-        st.rerun()
-
-    if st.session_state.messages:
-        transcript = "\n\n".join(
-            f"{m['role'].upper()}: {m['content']}" for m in st.session_state.messages
-        )
-        st.download_button("Download chat", transcript, file_name="campusgpt_chat.txt")
 
 # ---------- pick which key to use ----------
 api_key = user_key.strip() if user_key else server_key
@@ -69,78 +63,100 @@ if not api_key:
     st.stop()
 rag.configure(api_key)
 
-# ---------- build the index when files change ----------
+# ---------- load PDFs and split into sections (no API calls, so it is fast) ----------
 if uploaded:
     files_key = tuple((f.name, f.size) for f in uploaded)
     if files_key != st.session_state.files_key:
-        with st.spinner("Reading PDFs..."):
-            pages = []
+        with st.spinner("Reading PDFs and finding sections..."):
+            sections = []
             for f in uploaded:
-                pages.extend(rag.load_pdf(f, name=f.name))
+                pages, outline = rag.load_pdf(f, name=f.name)
+                sections.extend(rag.build_sections(pages, outline))
+            rag.number_sections(sections)
 
-        if not pages:
+        if not sections:
             st.error("No text found. These PDFs may be scanned images.")
             st.stop()
 
-        chunks = rag.chunk_pages(pages)
-
-        if len(chunks) > rag.MAX_CHUNKS:
-            st.error(
-                f"This document is too large for the free demo ({len(chunks)} chunks, "
-                f"limit {rag.MAX_CHUNKS}). Please upload a smaller PDF, such as a few "
-                f"chapters or about 30-40 pages."
-            )
-            st.stop()
-
-        bar = st.progress(0.0, text="Building search index... this can take a minute.")
-        try:
-            index = rag.build_vector_index(
-                chunks, progress=lambda p: bar.progress(p, text="Building search index...")
-            )
-        except rag.QuotaError:
-            bar.empty()
-            st.error(QUOTA_MSG)
-            st.stop()
-        except Exception as e:
-            bar.empty()
-            st.error(f"Could not build the index: {e}")
-            st.stop()
-        bar.empty()
-
-        st.session_state.index = index
-        st.session_state.chunks = chunks
+        st.session_state.sections = sections
+        st.session_state.router = rag.build_router(sections)
+        st.session_state.cache = {}
         st.session_state.files_key = files_key
         st.session_state.messages = []
+        st.session_state.topic_map = None
         st.session_state.questions = None
-        st.sidebar.success(f"Indexed {len(pages)} pages into {len(chunks)} chunks.")
+        st.sidebar.success(f"Found {len(sections)} sections. Ready to chat!")
 
 # ---------- main area ----------
 st.header("Chat with your documents")
 
-if st.session_state.index is None:
+sections = st.session_state.sections
+if not sections:
     st.info("👈 Upload one or more PDFs in the sidebar to get started.")
     st.stop()
+
+# Sidebar controls that need the sections
+with st.sidebar:
+    scope_ids = st.multiselect(
+        "Focus on specific section(s) (optional)",
+        options=[s["id"] for s in sections],
+        format_func=lambda i: rag.section_label(sections[i]),
+        help="Leave empty and CampusGPT will pick the best sections automatically.",
+    )
+    if st.button("Clear chat"):
+        st.session_state.messages = []
+        st.rerun()
+    if st.session_state.messages:
+        transcript = "\n\n".join(
+            f"{m['role'].upper()}: {m['content']}" for m in st.session_state.messages
+        )
+        st.download_button("Download chat", transcript, file_name="campusgpt_chat.txt")
+
+# Document map: read the subtopics first
+with st.expander(f"🗺️ Document map ({len(sections)} sections)"):
+    st.caption("Skim the structure first, then ask about the part you want to go deep into.")
+    for s in sections:
+        st.markdown(f"- **{s['title']}** · {s['source']} · pages {s['start']}-{s['end']}")
+    if st.button("✨ Generate topic summary of each section"):
+        with st.spinner("Reading section openings..."):
+            try:
+                st.session_state.topic_map = rag.generate_topic_map(sections)
+            except rag.QuotaError:
+                st.error(QUOTA_MSG)
+    if st.session_state.topic_map:
+        st.markdown(st.session_state.topic_map)
 
 # Practice questions feature
 with st.expander("📝 Generate practice questions"):
     if st.button("Create 5 questions"):
         with st.spinner("Writing questions..."):
             try:
-                st.session_state.questions = rag.generate_practice_questions(st.session_state.chunks)
+                st.session_state.questions = rag.generate_practice_questions(sections)
             except rag.QuotaError:
                 st.error(QUOTA_MSG)
     if st.session_state.questions:
         st.markdown(st.session_state.questions)
 
+
+def show_sources(sources, searched):
+    if searched:
+        st.caption("Searched sections: " + " | ".join(searched))
+    if sources:
+        with st.expander("Sources"):
+            for s in sources:
+                st.markdown(
+                    f"**{s['source']}**, page {s['page']} · {s.get('section', '')} "
+                    f"(similarity {s['score']:.2f})"
+                )
+                st.caption(s["text"][:300] + "...")
+
+
 # Show earlier messages
 for m in st.session_state.messages:
     with st.chat_message(m["role"]):
         st.markdown(m["content"])
-        if m.get("sources"):
-            with st.expander("Sources"):
-                for s in m["sources"]:
-                    st.markdown(f"**{s['source']}**, page {s['page']} (similarity {s['score']:.2f})")
-                    st.caption(s["text"][:300] + "...")
+        if m["role"] == "assistant":
+            show_sources(m.get("sources"), m.get("searched"))
 
 # New question
 question = st.chat_input("Ask a question about your PDF...")
@@ -151,25 +167,26 @@ if question:
     history = [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages]
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
+        with st.spinner("Finding the right sections and reading them in detail..."):
             try:
-                answer, sources = rag.ask(
+                answer, sources, searched = rag.ask(
                     question,
-                    st.session_state.index,
-                    st.session_state.chunks,
+                    sections,
+                    st.session_state.router,
+                    st.session_state.cache,
+                    scope_ids=scope_ids,
                     chat_history=history,
                     top_k=top_k,
                     min_score=min_score,
                     mode=mode,
+                    n_sections=n_sections,
                 )
             except rag.QuotaError:
-                answer, sources = QUOTA_MSG, []
+                answer, sources, searched = QUOTA_MSG, [], []
         st.markdown(answer)
-        if sources:
-            with st.expander("Sources"):
-                for s in sources:
-                    st.markdown(f"**{s['source']}**, page {s['page']} (similarity {s['score']:.2f})")
-                    st.caption(s["text"][:300] + "...")
+        show_sources(sources, searched)
 
     st.session_state.messages.append({"role": "user", "content": question})
-    st.session_state.messages.append({"role": "assistant", "content": answer, "sources": sources})
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "sources": sources, "searched": searched}
+    )
